@@ -5,7 +5,7 @@ from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from dphs1015tool import calculate_window_drain, detect_charge_end, detect_charging_trend, init_measurements_db, insert_measurement, load_history_points, trend_key_for
+from dphs1015tool import calculate_window_drain, detect_charge_end, detect_charging_trend, init_measurements_db, insert_measurement, load_history_points, trend_key_for, typical_drain_rate
 
 
 class DrainRateWindowTests(unittest.TestCase):
@@ -74,6 +74,36 @@ class DrainRateWindowTests(unittest.TestCase):
             points=load_history_points(12,db_path=db_path,reference_time=end)
             self.assertEqual([point["level"] for point in points],[80])
             self.assertAlmostEqual(points[0]["position"],2/12)
+
+
+
+
+class TypicalRateTests(unittest.TestCase):
+    def setUp(self):
+        self.folder = tempfile.TemporaryDirectory()
+        self.addCleanup(self.folder.cleanup)
+        self.db = Path(self.folder.name) / "m.db"
+        init_measurements_db(self.db)
+        self.now = datetime(2026, 3, 1, tzinfo=timezone.utc)
+
+    def session(self, start, levels, source="radio-dongle"):
+        for minute, level in enumerate(levels):
+            insert_measurement("exact", level, source, "radio", True, None,
+                               recorded_at=start + timedelta(minutes=minute), db_path=self.db)
+
+    def test_too_little_history_gives_no_rate(self):
+        self.session(self.now - timedelta(days=1), [80 - m // 12 for m in range(60)])
+        self.assertIsNone(typical_drain_rate(self.db, reference_time=self.now))
+
+    def test_discharge_sessions_are_combined_and_charging_is_skipped(self):
+        # Two 2-hour sessions at 6 %/h, one charging session, one Bluetooth session.
+        for day in (2, 3):
+            self.session(self.now - timedelta(days=day), [90 - m // 10 for m in range(121)])
+        self.session(self.now - timedelta(days=4), [20 + m // 2 for m in range(121)])
+        self.session(self.now - timedelta(days=5), [90 - m // 3 for m in range(121)], source="bluetooth-live")
+        rate = typical_drain_rate(self.db, reference_time=self.now)
+        self.assertIsNotNone(rate)
+        self.assertAlmostEqual(rate, 6.0, delta=0.6)
 
 
 if __name__ == "__main__":

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-import ctypes, json, os, queue, sqlite3, subprocess, sys, threading, time, traceback, winreg
+import ctypes, json, os, queue, sqlite3, subprocess, sys, threading, time, traceback, uuid, winreg
 from collections import deque
 from contextlib import closing
 from ctypes import wintypes
@@ -13,22 +13,32 @@ from typing import Optional
 import hid
 from PySide6.QtCore import QObject, Property, QTimer, Qt, Signal, Slot, QUrl
 from PySide6.QtGui import QAction, QColor, QFont, QIcon, QPainter, QPen, QPixmap
+from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtQml import QQmlApplicationEngine
 from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 
 APP_NAME = "DPHS1015Tool"
+APP_VERSION = "0.2.0"
 DISPLAY_NAME = "DP-HS-1015 Monitor"
 VID, PID = 0x10D6, 0xB011
 BATTERY_KEY = "{104EA319-6EE2-4701-BD47-8DDBF425BBE5} 2"
 BT_DEVICE_NAME = "DP-HS-1015"
 HFP_SERVICE_UUID16 = 0x111E
-DONGLE_POLL_SECONDS = 60.0
-RADIO_CONNECTION_GRACE_SECONDS = 10 * 60
+DONGLE_POLL_SECONDS = 60.0          # cadence while the dongle answers
+DONGLE_RETRY_SECONDS = 20.0         # one quick probe while it stays silent
+DONGLE_IDLE_SECONDS = 90.0          # after the dongle reported the link as down
+EXACT_FRESH_SECONDS = 150.0         # an exact reading counts as current this long
+LINK_RESTORE_SECONDS = 5 * 60       # trust a persisted link state after a quick restart
+LOG_MAX_BYTES = 2 * 1024 * 1024
+TYPICAL_RATE_DAYS = 90              # history used for the usual drain rate
+TYPICAL_SESSION_GAP_SECONDS = 600   # a longer pause starts a new session
+TYPICAL_MIN_HOURS = 3.0             # total discharge time needed to trust it
+TYPICAL_REFRESH_SECONDS = 6 * 3600
 RATE_WINDOW_MIN_SECONDS = 30 * 60
 RATE_WINDOW_MAX_SECONDS = 60 * 60
 RATE_MIN_POINTS = 8
 RATE_NOISE_FLOOR = 1.0
-DB_PERIODIC_SECONDS = 30.0
+DB_PERIODIC_SECONDS = 5 * 60.0
 CHARGE_DETECT_SECONDS = 15 * 60
 CHARGE_MIN_SPAN_SECONDS = 5 * 60
 CHARGE_MIN_POINTS = 6
@@ -42,6 +52,7 @@ MEASUREMENTS_DB_PATH = DATA_DIR / "measurements.db"
 HFP_RESTORE_MARKER = DATA_DIR / "hfp_restore_pending"
 FF90_IO_LOCK = threading.Lock()
 DB_IO_LOCK = threading.Lock()
+LOG_LOCK = threading.Lock()
 
 
 def now_utc(): return datetime.now(timezone.utc)
@@ -98,6 +109,38 @@ def calculate_window_drain(readings):
     return rate if 0.1 <= rate <= 20.0 else None
 
 
+def typical_drain_rate(db_path=None, days=TYPICAL_RATE_DAYS, reference_time=None):
+    """Usual %/hour over past 2.4G discharge sessions, or None with too little history.
+
+    A session is a run of exact readings without long pauses.  Sessions that
+    are short, flat or rising (charging) are skipped; the rest are combined as
+    total percent dropped over total hours, so long sessions weigh more.
+    """
+    end = reference_time or now_utc(); start = end - timedelta(days=days)
+    with DB_IO_LOCK, closing(sqlite3.connect(db_path or MEASUREMENTS_DB_PATH, timeout=5)) as db:
+        rows = db.execute(
+            "SELECT recorded_at,battery_level FROM battery_measurements "
+            "WHERE is_exact=1 AND is_valid=1 AND battery_level IS NOT NULL AND source LIKE 'radio-%' "
+            "AND recorded_at>=? ORDER BY recorded_at", (start.isoformat(),)).fetchall()
+    sessions = []
+    for stamp, level in rows:
+        moment = parse_dt(stamp)
+        if moment is None: continue
+        if sessions and (moment - sessions[-1][-1][0]).total_seconds() <= TYPICAL_SESSION_GAP_SECONDS:
+            sessions[-1].append((moment, float(level)))
+        else:
+            sessions.append([(moment, float(level))])
+    dropped = hours_total = 0.0
+    for session in sessions:
+        hours = (session[-1][0] - session[0][0]).total_seconds() / 3600
+        if hours < 0.5 or len(session) < RATE_MIN_POINTS: continue
+        edge = max(2, min(6, len(session) // 4))
+        drop = median(v for _, v in session[:edge]) - median(v for _, v in session[-edge:])
+        if drop < 1 or not 0.5 <= drop / hours <= 20: continue
+        dropped += drop; hours_total += hours
+    return dropped / hours_total if hours_total >= TYPICAL_MIN_HOURS else None
+
+
 def detect_charging_trend(readings):
     """Infer charging conservatively; GetBattVal exposes no charging flag."""
     clean=sorted((t,float(level)) for t,level in readings if t is not None)
@@ -133,12 +176,20 @@ def trend_key_for(source,mode):
 
 
 def log(msg: str):
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
-    try:
-        with DIAG_PATH.open("a", encoding="utf-8") as f:
-            f.write(f"[{datetime.now().isoformat(timespec='seconds')}] {msg}\n")
-    except Exception:
-        pass
+    line = f"[{datetime.now().isoformat(timespec='seconds')}] {msg}\n"
+    with LOG_LOCK:
+        try:
+            DATA_DIR.mkdir(parents=True, exist_ok=True)
+            # Keep one previous file so the log cannot grow without bound.
+            if DIAG_PATH.exists() and DIAG_PATH.stat().st_size > LOG_MAX_BYTES:
+                DIAG_PATH.replace(DIAG_PATH.with_name("diagnostics.old.log"))
+        except OSError:
+            pass
+        try:
+            with DIAG_PATH.open("a", encoding="utf-8") as f:
+                f.write(line)
+        except Exception:
+            pass
 
 
 def init_measurements_db(db_path=MEASUREMENTS_DB_PATH):
@@ -222,6 +273,70 @@ if($ag.Count -eq 1){{ $bp=Get-PnpDeviceProperty -InstanceId $ag[0].InstanceId -K
 
 
 
+class _DevPropKey(ctypes.Structure):
+    _fields_ = [("fmtid", ctypes.c_ubyte * 16), ("pid", wintypes.ULONG)]
+
+
+def _devpropkey(guid: str, pid: int):
+    key = _DevPropKey(); key.pid = pid
+    ctypes.memmove(key.fmtid, uuid.UUID(guid).bytes_le, 16)
+    return key
+
+
+_DEVPKEY_NAME = ("b725f130-47ef-101a-a5f1-02608c9eebac", 10)
+_DEVPKEY_FRIENDLY_NAME = ("a45c254e-df1c-4efd-8020-67d146a850e0", 14)
+_CM_FILTER_ENUMERATOR, _CM_FILTER_PRESENT = 0x1, 0x100
+
+
+def _devnode_property(cm, devinst, key, size=512):
+    """Return (type, raw bytes) of a device-node property, or None."""
+    prop = _devpropkey(*key); kind = wintypes.ULONG(); length = wintypes.ULONG(size)
+    buf = (ctypes.c_ubyte * size)()
+    if cm.CM_Get_DevNode_PropertyW(devinst, ctypes.byref(prop), ctypes.byref(kind), buf, ctypes.byref(length), 0):
+        return None
+    return kind.value, bytes(buf[:length.value])
+
+
+def query_bt_battery():
+    """Read the battery percent Windows keeps for the Hands-Free AG node.
+
+    Uses the configuration manager directly; spawning PowerShell every few
+    seconds was slow enough to time out whenever the PC was busy.
+    """
+    cm = ctypes.WinDLL("cfgmgr32", use_last_error=True)
+    flags = _CM_FILTER_ENUMERATOR | _CM_FILTER_PRESENT
+    size = wintypes.ULONG()
+    if cm.CM_Get_Device_ID_List_SizeW(ctypes.byref(size), "BTHENUM", flags) or size.value < 2:
+        return None
+    ids = ctypes.create_unicode_buffer(size.value)
+    if cm.CM_Get_Device_ID_ListW("BTHENUM", ids, size.value, flags):
+        return None
+    wanted = f"{BT_DEVICE_NAME} Hands-Free AG".casefold(); found = []
+    for device_id in ids[:size.value].split("\x00"):
+        if "{0000111E-" not in device_id.upper():
+            continue
+        devinst = wintypes.DWORD()
+        if cm.CM_Locate_DevNodeW(ctypes.byref(devinst), device_id, 0):
+            continue
+        for key in (_DEVPKEY_NAME, _DEVPKEY_FRIENDLY_NAME):
+            value = _devnode_property(cm, devinst, key)
+            if value and value[1].decode("utf-16-le", "replace").rstrip("\x00").casefold() == wanted:
+                found.append(devinst.value); break
+    if len(found) != 1:
+        return None
+    guid, _, pid = BATTERY_KEY.partition(" ")
+    value = _devnode_property(cm, wintypes.DWORD(found[0]), (guid.strip("{}"), int(pid)), 16)
+    if not value or not value[1]:
+        return None
+    level = int.from_bytes(value[1][:4], "little")
+    return level if 0 <= level <= 100 else None
+
+
+def dongle_present():
+    try: return bool(hid.enumerate(VID, PID))
+    except Exception: return False
+
+
 def query_radio_battery_dongle(samples=3, per_sample_timeout=.75):
     """Read exact battery percent from Actions GetBattVal over the USB dongle."""
     if not FF90_IO_LOCK.acquire(timeout=2.0):
@@ -260,9 +375,7 @@ def query_radio_battery_dongle(samples=3, per_sample_timeout=.75):
             time.sleep(.04)
         if not values:
             raise TimeoutError("dongle GetBattVal did not answer")
-        values.sort(); level=values[len(values)//2]
-        log(f"Dongle exact radio battery={level}% samples={values}")
-        return level
+        values.sort(); return values[len(values)//2]
     finally:
         if d is not None:
             try: d.close()
@@ -418,6 +531,8 @@ class State:
     charging_since: Optional[str] = None
     charging_peak: Optional[int] = None
     discharge_since: Optional[str] = None
+    radio_link: Optional[bool] = None
+    seen_time: Optional[str] = None
 
 
 def load_state():
@@ -445,9 +560,6 @@ def history(kind, level, **extra):
 
 
 def startup_cmd():
-    launcher = os.environ.get("DPHS1015TOOL_LAUNCHER")
-    if launcher:
-        return f'"{launcher}" --background'
     if getattr(sys, "frozen", False): return f'"{sys.executable}" --background'
     return f'"{sys.executable}" "{Path(__file__).resolve()}" --background'
 
@@ -468,70 +580,132 @@ def set_autostart(enabled):
 
 
 class Probe(threading.Thread):
-    """Strictly passive HID listener: no write/send_feature_report calls."""
+    """Passive listener for the dongle's vendor HID collections; it sends nothing.
+
+    Handles are opened again whenever the dongle re-enumerates (replug, sleep
+    and resume), so link reports keep arriving for as long as the app runs.
+    """
+    VENDOR_PAGES = (0xFF90, 0xFF82)
+    RESCAN_SECONDS = 5.0
+
     def __init__(self, q):
         super().__init__(daemon=True, name="DPHS passive HID")
-        self.q, self.stop_evt, self.devs = q, threading.Event(), []
+        self.q, self.stop_evt, self.devs = q, threading.Event(), {}
+        self.present = False; self.scanned = False; self.failed = set()
 
     def stop(self): self.stop_evt.set()
 
-    def run(self):
-        for info in hid.enumerate(VID, PID):
+    def _drop(self, path):
+        _, d = self.devs.pop(path, (None, None))
+        if d is not None:
+            try: d.close()
+            except Exception: pass
+
+    def _rescan(self):
+        try: infos = {i["path"]: i for i in hid.enumerate(VID, PID)}
+        except Exception as e:
+            log(f"HID enumerate failed: {e!r}"); return
+        present = bool(infos)
+        if present != self.present or not self.scanned:
+            log("USB dongle " + ("found" if present else "not found"))
+            self.present = present; self.q.put(("usb", present))
+        self.scanned = True
+        for path in [p for p in self.devs if p not in infos]: self._drop(path)
+        self.failed &= set(infos)
+        for path, info in infos.items():
+            up = int(info.get("usage_page") or 0)
+            if path in self.devs or up not in self.VENDOR_PAGES: continue
             try:
-                d=hid.device(); d.open_path(info["path"]); d.set_nonblocking(1)
-                self.devs.append((info,d))
-                desc=bytes(d.get_report_descriptor())
-                inp=(b"\x81\x02" in desc or b"\x82\x02\x01" in desc)
-                out=(b"\x91\x02" in desc)
-                log(f"HID usage_page=0x{int(info.get('usage_page') or 0):04X} usage=0x{int(info.get('usage') or 0):04X} input={inp} output={out} desc={desc.hex(' ')}")
-            except Exception as e: log(f"HID open failed: {e!r}")
+                d = hid.device(); d.open_path(path); d.set_nonblocking(1)
+                self.devs[path] = (info, d); self.failed.discard(path)
+                log(f"HID opened usage_page=0x{up:04X}")
+            except Exception as e:
+                if path not in self.failed: log(f"HID open failed for usage_page=0x{up:04X}: {e!r}")
+                self.failed.add(path)
+
+    def run(self):
+        next_scan = 0.0
         while not self.stop_evt.is_set():
-            for info,d in list(self.devs):
+            now = time.monotonic()
+            if now >= next_scan:
+                self._rescan(); next_scan = now + self.RESCAN_SECONDS
+            for path, (info, d) in list(self.devs.items()):
                 try:
-                    up=int(info.get("usage_page") or 0)
-                    if up==0xFF90:
+                    up = int(info.get("usage_page") or 0)
+                    if up == 0xFF90:
                         if not FF90_IO_LOCK.acquire(blocking=False):
                             continue
-                        try: r=d.read(64)
+                        try: r = d.read(64)
                         finally: FF90_IO_LOCK.release()
                     else:
-                        r=d.read(64)
+                        r = d.read(64)
                     if r:
-                        raw=bytes(r)
-                        log(f"HID RX up=0x{up:04X}, report=0x{raw[0]:02X}, bytes={len(raw)}")
-                        self.q.put(("hid",up,raw))
-                except Exception as e: log(f"HID read failed: {e!r}")
+                        raw = bytes(r)
+                        if not (up == 0xFF90 and len(raw) > 1 and raw[1] == 0x65):
+                            log(f"HID RX up=0x{up:04X}, report=0x{raw[0]:02X}, command=0x{raw[1] if len(raw) > 1 else 0:02X}, bytes={len(raw)}")
+                        self.q.put(("hid", up, raw))
+                except Exception as e:
+                    # The handle is dead (device re-enumerated); the next rescan reopens it.
+                    log(f"HID read failed, reopening: {e!r}"); self._drop(path); next_scan = 0.0
             time.sleep(.02)
-        for _,d in self.devs:
-            try:d.close()
-            except Exception:pass
+        for path in list(self.devs): self._drop(path)
 
 
 class Monitor:
+    """Tracks where the headset is reachable and what its charge is.
+
+    The dongle reports link changes (55 6B: 0 = headset linked, 1 = link lost),
+    and that report is the connection truth for 2.4G.  It answers GetBattVal
+    only part of the time while linked, so a silent dongle means "no fresh
+    reading", never "disconnected".
+    """
     def __init__(self):
         self.s=load_state(); self.lock=threading.RLock(); self.q=queue.Queue()
         if self.s.rate_version < 2:
             self.s.drain_rate=1.5; self.s.samples=0; self.s.rate_version=2; save_state(self.s)
-        self.usb=False; self.cache=None; self.error=None; self.running=True; self.bt_connected=False; self.headset_connected=False
+        self.usb=False; self.cache=None; self.error=None; self.running=True; self.bt_connected=False
         self.radio_exact=None; self.radio_exact_time=None; self.radio_error=None
         self.radio_lock=threading.Lock(); self.radio_last_attempt=0.0
-        self.last_db_write_monotonic=0.0
+        self.radio_silent_since=None; self.radio_misses=0
+        self.last_db_write_monotonic=0.0; self.last_periodic_kind=None; self.last_seen_save=0.0
         try:init_measurements_db()
         except Exception as e:log(f"measurements DB init failed: {e!r}")
         self.exact_history=deque(maxlen=180)
         self.calibration_history=deque(maxlen=180);self.charge_history=deque(maxlen=30);self.trend_key=None
         self._load_exact_history()
+        self.typical_rate=None; self.typical_loaded_at=0.0; self._load_typical_rate()
         recover_hfp_service_if_needed()
-        # A recent direct HID/radio observation survives a quick app restart.
-        # Windows' Bluetooth flag alone is not allowed to override it.
         if self.s.mode not in ("bluetooth","radio"): self.s.mode="unknown"
-        mode_time=parse_dt(self.s.mode_time);mode_age=None if mode_time is None else (now_utc()-mode_time).total_seconds()
-        trusted_source=self.s.mode_source in ("hid-event","radio-dongle")
-        self.mode_confirmed=bool(trusted_source and mode_age is not None and 0<=mode_age<=12*3600)
-        self.last_radio_proof_time=mode_time if self.mode_confirmed and self.s.mode=="radio" else None
-        self.headset_connected=bool(self.last_radio_proof_time and mode_age<=RADIO_CONNECTION_GRACE_SECONDS)
+        self.radio_link=self._restored_radio_link()
+        self.headset_connected=self.radio_link is True
         self.live_bt=False
         self.probe=Probe(self.q); self.probe.start()
+
+    def _load_typical_rate(self):
+        self.typical_loaded_at=time.monotonic()
+        try:self.typical_rate=typical_drain_rate()
+        except Exception as e:log(f"usual drain rate unavailable: {e!r}")
+
+    def working_rate(self):
+        """Drain rate to use now: this session's once measured, else the usual one."""
+        with self.lock:
+            if self.s.samples or not self.typical_rate:return self.s.drain_rate
+            return self.typical_rate
+
+    def _restored_radio_link(self):
+        """Link changes are only reported as they happen, so the saved link
+        state is reused only when the app was restarted within a few minutes."""
+        seen=parse_dt(self.s.seen_time)
+        if seen is None:
+            # State written by 0.1.0: the last link report is kept in mode/mode_source,
+            # and the file itself was rewritten every few seconds while the app ran.
+            try:seen=datetime.fromtimestamp(STATE_PATH.stat().st_mtime,timezone.utc)
+            except OSError:seen=None
+            link=(self.s.mode=="radio") if self.s.mode_source=="hid-event" else None
+        else:
+            link=self.s.radio_link
+        age=None if seen is None else (now_utc()-seen).total_seconds()
+        return link if age is not None and 0<=age<=LINK_RESTORE_SECONDS else None
 
     def _load_exact_history(self):
         cutoff=now_utc()-timedelta(seconds=RATE_WINDOW_MAX_SECONDS)
@@ -569,7 +743,6 @@ class Monitor:
             log(f"measurement DB write failed: {e!r}")
 
     def record_periodic_state(self):
-        if time.monotonic()-self.last_db_write_monotonic<DB_PERIODIC_SECONDS:return
         with self.lock:
             estimate=self.estimate();cache=self.cache;last_exact=parse_dt(self.s.last_exact_time)
             age=None if last_exact is None else max(0,(now_utc()-last_exact).total_seconds())
@@ -577,8 +750,12 @@ class Monitor:
             elif estimate is not None:level=estimate;kind="estimate";source="drain-model"
             elif cache is not None:level=cache;kind="cached";source="windows-cache"
             else:level=None;kind="unavailable";source="monitor"
+            # One row per state change, plus a slow heartbeat while connected.
+            due=time.monotonic()-self.last_db_write_monotonic>=DB_PERIODIC_SECONDS
+            if kind==self.last_periodic_kind and (kind=="unavailable" or not due):return
+            self.last_periodic_kind=kind
             metadata={"last_exact_age_seconds":age,"usb_present":self.usb,"headset_connected":self.headset_connected,
-                      "bt_connected":self.bt_connected,"mode_confirmed":self.mode_confirmed,"charging":self.s.charging,
+                      "bt_connected":self.bt_connected,"radio_link":self.radio_link,"charging":self.s.charging,
                       "radio_error":self.radio_error,"windows_error":self.error}
         self._write_measurement(kind,level,source,False,metadata)
 
@@ -598,33 +775,62 @@ class Monitor:
     def close(self):
         self.running=False; self.probe.stop()
         recover_hfp_service_if_needed()
+        with self.lock:
+            self.s.seen_time=iso_now(); save_state(self.s)
+
+    def _reset_charging(self):
+        self.s.charging=False;self.s.charging_since=None;self.s.charging_peak=None
+
+    def _set_radio_link(self, up, source):
+        """Record the 2.4G link state.  Call with ``self.lock`` held."""
+        changed=self.radio_link is not up
+        self.radio_link=up; self.s.radio_link=up
+        if up:
+            self.s.mode="radio"; self.s.mode_time=iso_now(); self.s.mode_source=source
+            self.live_bt=False; self.headset_connected=True
+        else:
+            self.radio_exact=self.radio_exact_time=None; self.radio_error=None
+            self.radio_silent_since=None; self.radio_misses=0
+            self.headset_connected=bool(self.bt_connected)
+            if not self.headset_connected: self._reset_charging()
         save_state(self.s)
+        return changed
+
+    def _radio_reading(self, level, source):
+        """A GetBattVal reply: an exact level and proof that the link is up."""
+        level=int(level); stamp=iso_now()
+        with self.lock:
+            silent=self.radio_misses; same=self.radio_exact==level
+            self.radio_exact=level; self.radio_exact_time=stamp; self.radio_error=None
+            self.radio_silent_since=None; self.radio_misses=0
+            new_link=self._set_radio_link(True,"radio-dongle")
+        if silent or new_link or not same:
+            log(f"Dongle battery {level}%"+(f" after {silent} unanswered queries" if silent else ""))
+        self.record_exact(level,source)
+
+    def on_usb(self, present):
+        with self.lock:
+            self.usb=bool(present)
+            if not present and self.radio_link is not None: self._set_radio_link(None,"usb-removed")
+        threading.Thread(target=self.refresh, daemon=True, name="USB change refresh").start()
 
     def on_hid(self, up, raw):
-        # GetBattVal replies are also passive, high-confidence radio link proof.
-        if up==0xFF90 and len(raw)>=4 and raw[0]==0x55 and raw[1]==0x65 and raw[2]==1 and 0<=raw[3]<=100:
-            with self.lock:
-                self.last_radio_proof_time=now_utc();self.headset_connected=True
-                self.s.mode="radio";self.s.mode_time=iso_now();self.s.mode_source="radio-dongle"
-                self.mode_confirmed=True;self.live_bt=False;self.radio_error=None
-                self.radio_exact=int(raw[3]);self.radio_exact_time=self.s.mode_time;save_state(self.s)
-            self.record_exact(raw[3],"radio-hid-battery")
+        if up!=0xFF90 or len(raw)<4 or raw[0]!=0x55: return
+        if raw[1]==0x65 and raw[2]==1 and 0<=raw[3]<=100:
+            self._radio_reading(raw[3],"radio-dongle")
             return
-        # Observed on this exact dongle: FF90 / 55 6B 01/00 + BT MAC + device name
-        if up==0xFF90 and len(raw)>=19 and raw[0]==0x55 and raw[1]==0x6B:
-            mode="bluetooth" if raw[2]==1 else "radio"
+        # Link report from this dongle: 55 6B <state> <headset address> <name>.
+        # State 0 arrives when the headset links to the dongle, 1 when the link drops.
+        if raw[1]==0x6B and len(raw)>=19:
+            link_up=raw[2]==0
             with self.lock:
-                self.s.mode=mode; self.s.mode_time=iso_now();self.s.mode_source="hid-event";self.live_bt=(mode=="bluetooth")
-                self.mode_confirmed=True;self.headset_connected=True
-                if mode=="radio":self.last_radio_proof_time=now_utc()
-                if mode=="bluetooth": self.radio_exact=self.radio_exact_time=None
-                save_state(self.s)
-            self._write_measurement("mode-event",self.estimate(),"hid-event",False,{"hid_usage_page":hex(up),"new_mode":mode})
-            # Sync exact charge immediately after a confirmed mode switch.
-            if mode=="bluetooth":
-                threading.Thread(target=self.refresh, daemon=True, name="BT battery sync").start()
-            else:
+                self._set_radio_link(link_up,"hid-event")
+            log("Dongle reports the headset link is "+("up" if link_up else "down"))
+            self._write_measurement("mode-event",self.estimate(),"hid-event",False,{"hid_usage_page":hex(up),"radio_link":link_up})
+            if link_up:
                 threading.Thread(target=lambda:self.refresh_radio_battery(force=True), daemon=True, name="2.4G dongle battery sync").start()
+            else:
+                threading.Thread(target=self.refresh, daemon=True, name="Link down refresh").start()
 
     def record_exact(self, level, source):
         level=max(0,min(100,int(level))); t=now_utc()
@@ -671,88 +877,88 @@ class Monitor:
             t=parse_dt(self.s.last_exact_time)
             if not t:return float(self.s.last_exact_level)
             h=max(0,(now_utc()-t).total_seconds()/3600)
-            return max(0.,self.s.last_exact_level-self.s.drain_rate*h)
+            return max(0.,self.s.last_exact_level-self.working_rate()*h)
 
     def refresh(self):
-        with self.lock:radio_priority=self.s.mode=="radio" and self.mode_confirmed
-        try:
-            r=query_windows(); b=r.get("battery");bt_connected=query_bt_connected()
-            record_bt=False
-            with self.lock:
-                radio_priority=self.s.mode=="radio" and self.mode_confirmed
-                self.usb=bool(r.get("usbPresent")); self.cache=int(b) if b is not None else None
-                self.bt_connected=bt_connected;self.error=None
-                if self.cache is not None:
-                    self.s.last_cache=self.cache; self.s.last_cache_time=iso_now()
-                if bt_connected and not radio_priority:
-                    self.headset_connected=True;self.s.mode="bluetooth";self.s.mode_time=iso_now()
-                    self.s.mode_source="windows-connected"
-                    self.live_bt=True;self.mode_confirmed=True;record_bt=self.cache is not None
-                elif radio_priority:
-                    self.live_bt=False
-                else:
-                    self.live_bt=False
-                    if self.s.mode=="bluetooth":self.headset_connected=False
-                save_state(self.s)
-            if record_bt:self.record_exact(self.cache,"bluetooth-live")
-        except Exception as e:
-            self.error=str(e); log(f"Windows query failed: {e!r}")
-        # On process start a mode-switch event may already have been missed.
-        # A successful dongle GetBattVal is itself proof that the 2.4G remote is live.
-        if self.usb and (not self.bt_connected or radio_priority):
-            self.refresh_radio_battery()
-        elif not self.bt_connected and not radio_priority:
-            with self.lock:
-                self.headset_connected=False;self.s.charging=False;self.s.charging_since=None;self.s.charging_peak=None
-                save_state(self.s)
+        usb=self.probe.present if self.probe.scanned else dongle_present()
+        error=None
+        try:bt_connected=query_bt_connected()
+        except Exception as e:bt_connected=False;error=f"Bluetooth: {e}"
+        try:cache=query_bt_battery()
+        except Exception as e:cache=None;error=error or f"Windows: {e}"
+        record_bt=False
+        with self.lock:
+            if error and error!=self.error:log(f"Windows query failed: {error}")
+            self.usb=usb;self.bt_connected=bt_connected;self.cache=cache;self.error=error
+            if cache is not None:
+                self.s.last_cache=cache; self.s.last_cache_time=iso_now()
+            if not usb and self.radio_link is not None:self._set_radio_link(None,"usb-removed")
+            if self.radio_link is True:
+                self.live_bt=False;self.headset_connected=True
+            elif bt_connected:
+                self.live_bt=True;self.headset_connected=True
+                if self.s.mode!="bluetooth" or self.s.mode_source!="windows-connected":
+                    self.s.mode="bluetooth";self.s.mode_time=iso_now();self.s.mode_source="windows-connected"
+                record_bt=cache is not None
+            else:
+                self.live_bt=False
+                if self.headset_connected:
+                    self.headset_connected=False;self._reset_charging()
+            if time.monotonic()-self.last_seen_save>=60:
+                self.last_seen_save=time.monotonic();self.s.seen_time=iso_now();save_state(self.s)
+        if record_bt:self.record_exact(cache,"bluetooth-live")
+        if time.monotonic()-self.typical_loaded_at>=TYPICAL_REFRESH_SECONDS:self._load_typical_rate()
+        # Keep asking the dongle: a reply is both a reading and proof of the 2.4G link.
+        if usb:self.refresh_radio_battery()
         self.record_periodic_state()
 
+    def _radio_fresh(self):
+        t=parse_dt(self.radio_exact_time)
+        return self.radio_exact is not None and t is not None and (now_utc()-t).total_seconds()<=EXACT_FRESH_SECONDS
+
     def refresh_radio_battery(self, force=False):
+        with self.lock:
+            fresh=self._radio_fresh();link=self.radio_link
+        interval=DONGLE_POLL_SECONDS if fresh else (DONGLE_IDLE_SECONDS if link is False else DONGLE_RETRY_SECONDS)
         now=time.monotonic()
-        retry_after = DONGLE_POLL_SECONDS
-        if not force and now-self.radio_last_attempt < retry_after: return self.radio_exact
-        if not self.radio_lock.acquire(blocking=False): return self.radio_exact
+        if not force and now-self.radio_last_attempt<interval:return None
+        if not self.radio_lock.acquire(blocking=False):return None
         self.radio_last_attempt=now
         try:
-            level=query_radio_battery_dongle(); stamp=iso_now()
-            with self.lock:
-                self.radio_exact=level; self.radio_exact_time=stamp; self.radio_error=None
-                self.s.mode="radio"; self.s.mode_time=stamp;self.s.mode_source="radio-dongle"
-                self.last_radio_proof_time=now_utc()
-                self.mode_confirmed=True; self.live_bt=False;self.headset_connected=True
-                save_state(self.s)
-            self.record_exact(level,"radio-dongle")
+            # Three samples while the dongle is answering; one cheap probe while it is silent.
+            level=query_radio_battery_dongle(samples=3 if (fresh or force) else 1)
+            self._radio_reading(level,"radio-dongle")
             return level
         except Exception as e:
             with self.lock:
-                self.radio_error=str(e);self.radio_exact=None;self.radio_exact_time=None
-                proof_age=None if self.last_radio_proof_time is None else (now_utc()-self.last_radio_proof_time).total_seconds()
-                proof_fresh=proof_age is not None and 0<=proof_age<=RADIO_CONNECTION_GRACE_SECONDS
-                if not self.bt_connected and not proof_fresh:
-                    self.headset_connected=False;self.s.charging=False;self.s.charging_since=None;self.s.charging_peak=None
-                    save_state(self.s)
-            log(f"Dongle radio battery failed: {e!r}")
+                self.radio_error=str(e);self.radio_misses+=1;misses=self.radio_misses
+                if self.radio_silent_since is None:self.radio_silent_since=iso_now()
+            if misses==1 or misses%180==0:log(f"Dongle battery query unanswered (x{misses}): {e!r}")
             return None
         finally:
             self.radio_lock.release()
 
     def force_sync(self):
-        with self.lock: bt_connected=self.bt_connected;radio_priority=self.s.mode=="radio" and self.mode_confirmed
-        if not bt_connected or radio_priority:
+        with self.lock:usb=self.usb;link=self.radio_link;bt=self.bt_connected
+        if usb and (link is not False or not bt):
             level=self.refresh_radio_battery(force=True)
-            return (True,f"Точный заряд через донгл: {level}%") if level is not None else (True,"Гарнитура ещё не ответила донглу. Приложение повторит запрос автоматически.")
+            if level is not None:return True,f"Точный заряд через донгл: {level}%"
+            if link is True:
+                return True,f"Донгл пока не ответил, показана оценка. Запрос повторяется каждые {int(DONGLE_RETRY_SECONDS)} с."
         self.refresh()
-        if self.cache is None:return False,"Windows не отдаёт значение батареи."
-        if self.s.last_exact_level!=self.cache:self.record_exact(self.cache,"manual-bt-sync")
-        return True,f"Точный заряд: {self.cache}%"
+        with self.lock:cache=self.cache;bt=self.bt_connected
+        if bt and cache is not None:return True,f"Заряд по данным Windows (Bluetooth): {cache}%"
+        return False,"Гарнитура не на связи: нет ответа ни от донгла, ни по Bluetooth."
 
     def snap(self):
         with self.lock:
             return dict(usb=self.usb,cache=self.cache,error=self.error,radio_error=self.radio_error,mode=self.s.mode,
                         bt_connected=self.bt_connected,headset_connected=self.headset_connected,
-                        mode_confirmed=self.mode_confirmed,live_bt=self.live_bt,exact=self.s.last_exact_level,
+                        radio_link=self.radio_link,radio_fresh=self._radio_fresh(),radio_silent_since=self.radio_silent_since,
+                        live_bt=self.live_bt,exact=self.s.last_exact_level,
                         exact_time=self.s.last_exact_time,exact_source=self.s.last_exact_source,radio_exact=self.radio_exact,
                         radio_exact_time=self.radio_exact_time,rate=self.s.drain_rate,samples=self.s.samples,estimate=self.estimate(),
+                        typical_rate=self.typical_rate,
                         charging=self.s.charging,charging_since=self.s.charging_since,charging_peak=self.s.charging_peak)
 
     def recent_points(self, limit=10):
@@ -765,181 +971,173 @@ class Monitor:
             log(f"history DB read failed: {e!r}");return []
 
 
-def tray_image(level, exact=False):
-    im=Image.new("RGBA",(64,64),(32,32,36,255)); d=ImageDraw.Draw(im)
-    d.rounded_rectangle((2,2,61,61),radius=14,outline=(220,220,225,255),width=2)
-    text="?" if level is None else str(int(round(level)))
-    try: font=ImageFont.truetype(r"C:\Windows\Fonts\segoeuib.ttf",25 if len(text)<=2 else 21)
-    except Exception: font=ImageFont.load_default()
-    box=d.textbbox((0,0),text,font=font); x=(64-(box[2]-box[0]))/2; y=(64-(box[3]-box[1]))/2-3
-    d.text((x,y),text,fill=(245,245,245,255),font=font)
-    if exact:d.ellipse((48,48,57,57),fill=(240,240,240,255))
-    return im
+def level_color(level):
+    if level is None or level < 0: return "#8da8c0"
+    if level <= 10: return "#ff5364"
+    if level <= 25: return "#ffb648"
+    return "#42ec82"
 
 
-class App:
-    def __init__(self):
-        self.m=Monitor(); self.root=tk.Tk(); self.root.title(DISPLAY_NAME); self.root.geometry("450x350"); self.root.resizable(False,False)
-        self.root.protocol("WM_DELETE_WINDOW",self.root.withdraw); self.root.withdraw()
-        self.vars={k:tk.StringVar(value="—") for k in ("status","battery","mode","exact","rate","usb","probe")}
-        self.auto=tk.BooleanVar(value=autostart_enabled()); self.build_ui()
-        self.icon=pystray.Icon(APP_NAME,tray_image(None),DISPLAY_NAME,menu=pystray.Menu(
-            pystray.MenuItem("Открыть",lambda *_:self.root.after(0,self.show),default=True),
-            pystray.MenuItem("Обновить",lambda *_:threading.Thread(target=self.m.refresh,daemon=True).start()),
-            pystray.MenuItem("Диагностика",lambda *_:self.root.after(0,self.open_diag)),
-            pystray.Menu.SEPARATOR,pystray.MenuItem("Выход",lambda *_:self.root.after(0,self.exit))))
-        threading.Thread(target=self.icon.run,daemon=True).start(); threading.Thread(target=self.poll,daemon=True).start()
-        self.root.after(100,self.events); self.root.after(500,self.ui_tick)
-
-    def build_ui(self):
-        f=ttk.Frame(self.root,padding=16); f.pack(fill="both",expand=True)
-        ttk.Label(f,text="DP-HS-1015",font=("Segoe UI",18,"bold")).grid(row=0,column=0,columnspan=2,sticky="w")
-        ttk.Label(f,textvariable=self.vars["status"]).grid(row=1,column=0,columnspan=2,sticky="w",pady=(2,12))
-        for r,(title,key) in enumerate((("Заряд","battery"),("Режим","mode"),("Последний точный","exact"),("Расход","rate"),("USB-донгл","usb"),("HID-пробник","probe")),start=2):
-            ttk.Label(f,text=title+":").grid(row=r,column=0,sticky="w",pady=3); ttk.Label(f,textvariable=self.vars[key]).grid(row=r,column=1,sticky="w",padx=(12,0),pady=3)
-        b=ttk.Frame(f); b.grid(row=8,column=0,columnspan=2,sticky="w",pady=(14,6))
-        ttk.Button(b,text="Обновить",command=lambda:threading.Thread(target=self.m.refresh,daemon=True).start()).pack(side="left")
-        ttk.Button(b,text="Точный заряд сейчас",command=self.sync).pack(side="left",padx=6)
-        ttk.Button(b,text="Диагностика",command=self.open_diag).pack(side="left")
-        ttk.Checkbutton(f,text="Запускать вместе с Windows",variable=self.auto,command=self.toggle_auto).grid(row=9,column=0,columnspan=2,sticky="w",pady=(8,0))
-        ttk.Label(f,text="Точка в иконке = свежий точный замер. В 2.4G заряд читается напрямую из USB-донгла.",wraplength=410).grid(row=10,column=0,columnspan=2,sticky="w",pady=(12,0))
-
-    def show(self): self.root.deiconify(); self.root.lift(); self.root.focus_force()
-    def open_diag(self):
-        DATA_DIR.mkdir(parents=True,exist_ok=True)
-        if not DIAG_PATH.exists():DIAG_PATH.write_text("No diagnostics yet.\n",encoding="utf-8")
-        os.startfile(DIAG_PATH)
-    def toggle_auto(self):
-        try:set_autostart(bool(self.auto.get()))
-        except Exception as e:self.auto.set(not self.auto.get()); messagebox.showerror(DISPLAY_NAME,str(e))
-    def sync(self):
-        def w():
-            ok,msg=self.m.force_sync(); self.root.after(0,lambda:messagebox.showinfo(DISPLAY_NAME,msg) if ok else messagebox.showwarning(DISPLAY_NAME,msg))
-        threading.Thread(target=w,daemon=True).start()
-    def poll(self):
-        while self.m.running:self.m.refresh(); time.sleep(10)
-    def events(self):
-        try:
-            while True:
-                e=self.m.q.get_nowait()
-                if e[0]=="hid":self.m.on_hid(e[1],e[2])
-        except queue.Empty:pass
-        if self.m.running:self.root.after(100,self.events)
-    def notify(self,level):
-        if level is None:return
-        v=int(level)
-        for t in (20,10,5):
-            if v<=t:
-                if self.m.s.notified==t:return
-                self.m.s.notified=t; save_state(self.m.s)
-                try:self.icon.notify(f"DP-HS-1015: заряд около {v}%",DISPLAY_NAME)
-                except Exception:pass
-                return
-    def ui_tick(self):
-        s=self.m.snap(); bt_live=(s["live_bt"] and s["cache"] is not None)
-        rd=parse_dt(s["radio_exact_time"]); radio_fresh=(s["radio_exact"] is not None and rd is not None and (now_utc()-rd).total_seconds() <= DONGLE_POLL_SECONDS*2)
-        exact_live=bt_live or radio_fresh
-        if bt_live:
-            level=float(s["cache"]); btxt=f"{int(level)}% (точно, Bluetooth)"
-        elif radio_fresh:
-            level=float(s["radio_exact"]); btxt=f"{int(level)}% (точно, 2.4G через донгл)"
-        else:
-            level=s["estimate"]
-            if level is None and s["cache"] is not None:btxt=f"{s['cache']}% (последний BT-кэш, не текущий)"
-            elif level is None:btxt="не откалиброван"
-            else:btxt=f"~{int(round(level))}% ({'калибровано' if s['samples'] else 'грубая оценка'})"
-        if s["mode"]=="bluetooth":
-            mt="Bluetooth (событие подтверждено)" if s["mode_confirmed"] else "Bluetooth (последний известный)"
-        elif s["mode"]=="radio":
-            mt="2.4G (событие подтверждено)" if s["mode_confirmed"] else "2.4G (последний известный)"
-        else:
-            mt="неизвестен; ждём HID-событие"
-        et="—"
-        if radio_fresh:
-            et=f"{s['radio_exact']}% · {rd.astimezone().strftime('%d.%m %H:%M')}"
-        elif s["exact"] is not None:
-            d=parse_dt(s["exact_time"]); et=f"{s['exact']}% · {d.astimezone().strftime('%d.%m %H:%M') if d else '?'}"
-        self.vars["battery"].set(btxt); self.vars["mode"].set(mt); self.vars["exact"].set(et)
-        self.vars["rate"].set(f"{s['rate']:.2f}%/ч · образцов: {s['samples']}"); self.vars["usb"].set("найден VID_10D6/PID_B011" if s["usb"] else "не найден")
-        self.vars["probe"].set("HID RX + точный GetBattVal")
-        err=s["error"]
-        if err:
-            self.vars["status"].set("Ошибка Windows: "+err)
-        elif s["radio_error"] and not radio_fresh:
-            self.vars["status"].set("Ожидание ответа гарнитуры через донгл")
-        else:
-            self.vars["status"].set("OK")
-        self.icon.icon=tray_image(level,exact_live); self.icon.title=f"DP-HS-1015 · {'?' if level is None else str(int(round(level)))+'%'} · {mt}"; self.notify(level)
-        if self.m.running:self.root.after(1000,self.ui_tick)
-    def exit(self):
-        self.m.close()
-        try:self.icon.stop()
-        except Exception:pass
-        self.root.destroy()
-    def run(self):self.root.mainloop()
+def load_app_icon():
+    path = resource_path("app.ico")
+    return QIcon(str(path)) if path.exists() else QIcon()
 
 
-def app_icon(level=None, exact=False):
+def tray_icon(level=None, exact=False, fallback=None):
+    """Tray badge: the charge as a number, or the app icon while there is no reading."""
+    if level is None and fallback is not None and not fallback.isNull():
+        return fallback
     pix=QPixmap(64,64); pix.fill(Qt.transparent)
     p=QPainter(pix); p.setRenderHint(QPainter.Antialiasing)
-    p.setBrush(QColor("#102235")); p.setPen(QPen(QColor("#2b91ff"),3)); p.drawRoundedRect(3,3,58,58,14,14)
-    p.setPen(QColor("#f4f8ff")); p.setFont(QFont("Segoe UI",18 if level is None or level>=10 else 20,QFont.Bold))
-    p.drawText(pix.rect(),Qt.AlignCenter,"?" if level is None else str(int(round(level))))
-    if exact:p.setPen(Qt.NoPen);p.setBrush(QColor("#42ec82"));p.drawEllipse(48,48,10,10)
+    p.setBrush(QColor("#0d1b2a")); p.setPen(QPen(QColor(level_color(level)),4)); p.drawRoundedRect(3,3,58,58,15,15)
+    text="?" if level is None else str(int(round(level)))
+    p.setPen(QColor("#f4f8ff")); p.setFont(QFont("Segoe UI",17 if len(text)>2 else 23,QFont.Bold))
+    p.drawText(pix.rect(),Qt.AlignCenter,text)
+    if exact:p.setPen(QPen(QColor("#0d1b2a"),2));p.setBrush(QColor("#42ec82"));p.drawEllipse(45,45,15,15)
     p.end(); return QIcon(pix)
+
+
+def time_ago(moment):
+    if moment is None: return ""
+    seconds=max(0,int((now_utc()-moment).total_seconds()))
+    if seconds<60: return "только что"
+    if seconds<3600: return f"{seconds//60} мин назад"
+    if seconds<86400: return f"{seconds//3600} ч назад"
+    return f"{seconds//86400} дн назад"
+
+
+def clock_label(moment):
+    if moment is None: return ""
+    local=moment.astimezone()
+    return local.strftime("%H:%M") if local.date()==datetime.now().astimezone().date() else local.strftime("%d.%m %H:%M")
+
+
+def remaining_label(level, rate):
+    """Time until empty at the measured drain rate, as short Russian text."""
+    hours=level/rate
+    if hours<1: return f"≈ {max(5,int(round(hours*60/5)*5))} мин"
+    if hours<48: return f"≈ {int(round(hours))} ч"
+    return f"≈ {int(round(hours/24))} дн"
+
+
+def autostart_target():
+    """Executable the Run entry points at, or None."""
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Run") as k:
+            value=str(winreg.QueryValueEx(k, APP_NAME)[0])
+    except OSError: return None
+    return value.split('"')[1] if value.startswith('"') and value.count('"')>=2 else value.split(" ")[0]
+
+
+def build_view(s, history=()):
+    """Turn a Monitor snapshot into the texts and flags the window shows."""
+    connected=bool(s["headset_connected"]); link=s["radio_link"]
+    radio_fresh=connected and link is True and bool(s["radio_fresh"])
+    bt_live=connected and link is not True and s["bt_connected"] and s["cache"] is not None
+    exact_fresh=bool(radio_fresh or bt_live)
+    exact_dt=parse_dt(s["radio_exact_time"]) if radio_fresh else parse_dt(s["exact_time"])
+    exact_level=s["radio_exact"] if radio_fresh else s["exact"]
+
+    if not connected: level=-1; quality="none"; battery_detail="гарнитура не на связи"
+    elif radio_fresh: level=int(s["radio_exact"]); quality="exact"; battery_detail="точный замер через донгл 2.4G"
+    elif bt_live: level=int(s["cache"]); quality="exact"; battery_detail="по данным Windows через Bluetooth"
+    elif s["estimate"] is not None:
+        level=int(round(s["estimate"])); quality="estimate"
+        battery_detail="оценка по замеру в "+clock_label(exact_dt) if exact_dt else "оценка по последнему замеру"
+    elif s["cache"] is not None: level=int(s["cache"]); quality="estimate"; battery_detail="последнее значение Windows"
+    else: level=-1; quality="none"; battery_detail="ждём первый замер"
+
+    if not connected: battery_state="Не на связи"
+    elif s["charging"]: battery_state="Заряжается"
+    elif level<0: battery_state="Нет данных"
+    elif level>=98: battery_state="Полный заряд"
+    elif level<=10: battery_state="Пора заряжать"
+    elif level<=25: battery_state="Низкий заряд"
+    else: battery_state="Заряд в норме"
+
+    if not connected: mode_value="—"; mode_detail="гарнитура выключена"
+    elif link is True: mode_value="2.4G"; mode_detail="через USB-донгл"
+    else: mode_value="Bluetooth"; mode_detail="напрямую с этим компьютером"
+
+    exact_value="—" if exact_level is None else f"{int(exact_level)}%"
+    exact_detail="замеров ещё не было" if exact_dt is None else f"{clock_label(exact_dt)}, {time_ago(exact_dt)}"
+
+    usual=s.get("typical_rate")
+    full_charge=f"обычно {remaining_label(100,usual)[2:]} на полный заряд" if usual else ""
+    if connected and s["charging"]: rate=None; rate_value="—"; rate_detail="на зарядке не считается"
+    elif connected and s["samples"]:
+        rate=s["rate"]; rate_value=f"{rate:.1f}% в час".replace(".",","); rate_detail=full_charge or "за последний час"
+    elif usual:
+        rate=usual; rate_value=f"≈ {rate:.1f}% в час".replace(".",","); rate_detail=full_charge
+    elif connected: rate=None; rate_value="Считаем…"; rate_detail="нужно 30–60 минут замеров"
+    else: rate=None; rate_value="—"; rate_detail="нужна связь с гарнитурой"
+
+    if connected and s["charging"]: remaining_value="—"; remaining_detail="идёт зарядка"
+    elif connected and rate and rate>0.05 and level>0:
+        remaining_value=remaining_label(level,rate)
+        remaining_detail="по расходу за последний час" if s["samples"] else "по обычному расходу"
+    elif connected: remaining_value="—"; remaining_detail="появится вместе с расходом"
+    else: remaining_value="—"; remaining_detail="нужна связь с гарнитурой"
+
+    silent_dt=parse_dt(s["radio_silent_since"])
+    if not s["usb"]: dongle_value="Не найден"; dongle_detail="вставьте USB-донгл"; dongle_ok=False
+    elif radio_fresh: dongle_value="Отвечает"; dongle_detail="замер "+time_ago(exact_dt); dongle_ok=True
+    elif link is True:
+        dongle_value="Молчит"; dongle_ok=True
+        dongle_detail=(f"с {clock_label(silent_dt)}, " if silent_dt else "")+f"запрос каждые {int(DONGLE_RETRY_SECONDS)} с"
+    elif link is False: dongle_value="Подключён"; dongle_detail="гарнитура не на связи по 2.4G"; dongle_ok=True
+    else: dongle_value="Подключён"; dongle_detail="ждём ответ гарнитуры"; dongle_ok=True
+
+    if s["bt_connected"]:
+        bt_value="Подключён"; bt_detail="Windows не сообщает заряд" if s["cache"] is None else f"Windows показывает {int(s['cache'])}%"
+    else: bt_value="Не подключён"; bt_detail="связи с этим компьютером нет"
+
+    if not connected: status_kind="offline"; status_title="Не на связи"; status_short="гарнитура выключена"
+    elif s["charging"]: status_kind="charging"; status_title="Заряжается"; status_short="заряд растёт"
+    elif exact_fresh: status_kind="live"; status_title="На связи"; status_short="показан точный замер"
+    else: status_kind="estimate"; status_title="На связи"; status_short="показана оценка заряда"
+
+    return dict(level=level,quality=quality,battery_state=battery_state,battery_detail=battery_detail,connected=connected,
+                exact_fresh=exact_fresh,charging=bool(s["charging"]),status_kind=status_kind,status_title=status_title,status_short=status_short,
+                mode_value=mode_value,mode_detail=mode_detail,exact_value=exact_value,exact_detail=exact_detail,
+                rate_value=rate_value,rate_detail=rate_detail,remaining_value=remaining_value,remaining_detail=remaining_detail,
+                dongle_value=dongle_value,dongle_detail=dongle_detail,dongle_ok=dongle_ok,bt_value=bt_value,bt_detail=bt_detail,
+                bt_ok=bool(s["bt_connected"]),history=list(history))
 
 
 class UiBackend(QObject):
     changed=Signal(); requestShow=Signal(); requestHide=Signal(); notification=Signal(str);headsetConnected=Signal()
+    RECONNECT_QUIET_SECONDS=60
 
     def __init__(self,monitor,background=False):
         super().__init__(); self.m=monitor; self._view={}; self._autostart=autostart_enabled()
         self.background=background
         self._history_hours=1;self._history_cache=[];self._history_loaded_at=0.0
-        self._last_connected=None
-        # Refresh an existing Run entry after moving from the old one-file EXE
-        # to the fast Qt onedir layout.
+        self._last_connected=None;self._offline_since=None
+        # Repair the Run entry only when its executable no longer exists; a test
+        # build started once must not take over autostart from the installed one.
         if self._autostart:
-            try:set_autostart(True)
-            except Exception as e:log(f"autostart path migration failed: {e!r}")
+            target=autostart_target()
+            if target and not Path(target).exists():
+                try:set_autostart(True)
+                except Exception as e:log(f"autostart path repair failed: {e!r}")
         self.update()
 
-    def _get(self,key,default=None):return self._view.get(key,default)
-
-    @Property(int,notify=changed)
-    def batteryValue(self):return self._get("level",-1)
-    @Property(str,notify=changed)
-    def batteryState(self):return self._get("battery_state","Нет данных")
-    @Property(str,notify=changed)
-    def batteryDetail(self):return self._get("battery_detail","ожидание точного замера")
-    @Property(bool,notify=changed)
-    def connected(self):return self._get("connected",False)
-    @Property(bool,notify=changed)
-    def exactFresh(self):return self._get("exact_fresh",False)
-    @Property(bool,notify=changed)
-    def statusOk(self):return self._get("status_ok",False)
-    @Property(str,notify=changed)
-    def statusShort(self):return self._get("status_short","инициализация")
-    @Property(str,notify=changed)
-    def modeValue(self):return self._get("mode_value","—")
-    @Property(str,notify=changed)
-    def modeDetail(self):return self._get("mode_detail","ждём HID-событие")
-    @Property(str,notify=changed)
-    def exactValue(self):return self._get("exact_value","—")
-    @Property(str,notify=changed)
-    def exactDetail(self):return self._get("exact_detail","точных замеров ещё нет")
-    @Property(str,notify=changed)
-    def rateValue(self):return self._get("rate_value","Сбор данных…")
-    @Property(str,notify=changed)
-    def rateDetail(self):return self._get("rate_detail","нужно 30–60 минут")
-    @Property(str,notify=changed)
-    def usbValue(self):return "Найден" if self._get("usb_present",False) else "Не найден"
-    @Property('QVariantList',notify=changed)
-    def historyPoints(self):return self._get("history",[])
+    @Property('QVariantMap',notify=changed)
+    def view(self):return self._view
     @Property(int,notify=changed)
     def historyRangeHours(self):return self._history_hours
     @Property(bool,notify=changed)
     def autostart(self):return self._autostart
+    @Property(str,constant=True)
+    def iconUrl(self):
+        path=resource_path("app.ico");return QUrl.fromLocalFile(str(path)).toString() if path.exists() else ""
+    @Property(str,constant=True)
+    def heroUrl(self):
+        path=resource_path("assets")/"headset.png";return QUrl.fromLocalFile(str(path)).toString() if path.exists() else ""
+
+    @property
+    def level(self):return self._view.get("level",-1)
 
     @Slot()
     def windowReady(self):
@@ -954,7 +1152,7 @@ class UiBackend(QObject):
     def setHistoryHours(self,hours):
         if hours not in (1,12,24,72):return
         self._history_hours=hours;self._history_cache=self.m.history_points(hours)
-        self._history_loaded_at=time.monotonic();self._view["history"]=self._history_cache;self.changed.emit()
+        self._history_loaded_at=time.monotonic();self._view=dict(self._view,history=self._history_cache);self.changed.emit()
     @Slot()
     def exactNow(self):
         def work():
@@ -975,42 +1173,23 @@ class UiBackend(QObject):
             while True:
                 event=self.m.q.get_nowait()
                 if event[0]=="hid":self.m.on_hid(event[1],event[2])
+                elif event[0]=="usb":self.m.on_usb(event[1])
         except queue.Empty:pass
     @Slot()
     def update(self):
-        s=self.m.snap();connected=s["headset_connected"]
-        connection_became_live=self._last_connected is False and connected
+        s=self.m.snap();connected=s["headset_connected"];now=time.monotonic()
+        # Announce a connection only after a real absence, not after a brief link blip.
+        if self._last_connected and not connected:self._offline_since=now
+        came_back=(self._last_connected is False and connected and
+                   (self._offline_since is None or now-self._offline_since>=self.RECONNECT_QUIET_SECONDS))
         self._last_connected=connected
-        if time.monotonic()-self._history_loaded_at>=5:
-            self._history_cache=self.m.history_points(self._history_hours);self._history_loaded_at=time.monotonic()
-        bt_live=connected and s["bt_connected"] and s["live_bt"] and s["cache"] is not None
-        rd=parse_dt(s["radio_exact_time"]); radio_fresh=connected and s["radio_exact"] is not None and rd is not None and (now_utc()-rd).total_seconds()<=DONGLE_POLL_SECONDS*2
-        exact_fresh=bool(bt_live or radio_fresh)
-        if not connected:level=-1;battery_detail="гарнитура не отвечает"
-        elif bt_live:level=int(s["cache"]);battery_detail="точно, через Bluetooth"
-        elif radio_fresh:level=int(s["radio_exact"]);battery_detail="точно, через 2.4G-донгл"
-        elif s["estimate"] is not None:level=int(round(s["estimate"]));battery_detail="оценка по последнему точному замеру"
-        elif s["cache"] is not None:level=int(s["cache"]);battery_detail="последний BT-кэш, не текущий"
-        else:level=-1;battery_detail="ожидание точного замера"
-        if not connected:battery_state="Отключено"
-        elif s["charging"]:battery_state="Заряжается";battery_detail="устойчивый рост заряда · "+battery_detail
-        else:battery_state="Полностью заряжено" if level>=98 else ("Низкий заряд" if 0<=level<=20 else ("Заряд гарнитуры" if level>=0 else "Нет данных"))
-        if s["mode"]=="bluetooth":mode_value="Bluetooth";mode_detail="событие подтверждено" if connected and s["mode_confirmed"] else "последний известный"
-        elif s["mode"]=="radio":mode_value="2.4G";mode_detail="событие подтверждено" if connected and s["mode_confirmed"] else "последний известный"
-        else:mode_value="—";mode_detail="ждём HID-событие"
-        exact_level=s["radio_exact"] if radio_fresh else s["exact"]
-        exact_dt=rd if radio_fresh else parse_dt(s["exact_time"])
-        exact_value="—" if exact_level is None else f"{int(exact_level)}%"
-        exact_detail="точных замеров ещё нет" if exact_dt is None else exact_dt.astimezone().strftime("%d.%m.%Y · %H:%M")
-        status_ok=connected and not s["error"] and not (s["radio_error"] and not radio_fresh)
-        status_short="гарнитура отключена" if not connected else ("идёт зарядка" if s["charging"] else ("все системы в норме" if status_ok else "ошибка опроса"))
-        rate_value="—" if not connected else ("Заряжается" if s["charging"] else (f"{s['rate']:.2f}% / ч" if s["samples"] else "Сбор данных…"))
-        rate_detail="нет активного соединения" if not connected else ("расход заморожен до нового цикла разряда" if s["charging"] else (f"окно 30–60 мин · оценок: {s['samples']}" if s["samples"] else "нужно 30–60 минут точных данных"))
-        self._view=dict(level=level,battery_state=battery_state,battery_detail=battery_detail,connected=connected,usb_present=bool(s["usb"]),exact_fresh=exact_fresh,
-                        status_ok=status_ok,status_short=status_short,mode_value=mode_value,mode_detail=mode_detail,exact_value=exact_value,exact_detail=exact_detail,
-                        rate_value=rate_value,rate_detail=rate_detail,history=self._history_cache)
-        self.changed.emit()
-        if connection_became_live:self.headsetConnected.emit()
+        if now-self._history_loaded_at>=5:
+            self._history_cache=self.m.history_points(self._history_hours);self._history_loaded_at=now
+        view=build_view(s,self._history_cache)
+        if view!=self._view:
+            self._view=view;self.changed.emit()
+        if came_back:self.headsetConnected.emit()
+        level=view["level"]
         if level>=0 and not s["charging"]:
             threshold=5 if level<=5 else (10 if level<=10 else (20 if level<=20 else None))
             if threshold is not None and self.m.s.notified!=threshold:
@@ -1018,34 +1197,70 @@ class UiBackend(QObject):
 
 
 class ModernApp:
+    INSTANCE_NAME=APP_NAME+"-instance"
+
     def __init__(self):
         self.background="--background" in sys.argv
+        try:ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("DPHS1015Tool.Monitor")
+        except Exception:pass
         self.qt=QApplication([arg for arg in sys.argv if arg!="--background"]);self.qt.setQuitOnLastWindowClosed(False);self.qt.setApplicationName(DISPLAY_NAME)
+        self.icon=load_app_icon();self.qt.setWindowIcon(self.icon)
+        self.duplicate=not self._claim_instance()
+        if self.duplicate:return
         self.m=Monitor();self.backend=UiBackend(self.m,self.background);self.engine=QQmlApplicationEngine();self.engine.rootContext().setContextProperty("backend",self.backend)
         self.engine.load(QUrl.fromLocalFile(str(resource_path("Main.qml"))))
         if not self.engine.rootObjects():raise RuntimeError("Main.qml could not be loaded")
-        self.window=self.engine.rootObjects()[0];self.tray=QSystemTrayIcon(app_icon(),self.qt);self.tray.setToolTip(DISPLAY_NAME)
-        menu=QMenu();open_action=QAction("Открыть",menu);refresh_action=QAction("Обновить",menu);diag_action=QAction("Диагностика",menu);exit_action=QAction("Выход",menu)
+        self.window=self.engine.rootObjects()[0];self.window.setIcon(self.icon)
+        self.tray=QSystemTrayIcon(tray_icon(None,False,self.icon),self.qt);self.tray.setToolTip(DISPLAY_NAME)
+        menu=QMenu();open_action=QAction("Открыть",menu);refresh_action=QAction("Обновить",menu);diag_action=QAction("Журнал диагностики",menu);exit_action=QAction("Выход",menu)
         open_action.triggered.connect(self.backend.showWindow);refresh_action.triggered.connect(self.backend.refreshNow);diag_action.triggered.connect(self.backend.openDiagnostics);exit_action.triggered.connect(self.qt.quit)
-        menu.addAction(open_action);menu.addAction(refresh_action);menu.addAction(diag_action);menu.addSeparator();menu.addAction(exit_action);self.tray.setContextMenu(menu)
-        self.tray.activated.connect(lambda reason:self.backend.showWindow() if reason==QSystemTrayIcon.DoubleClick else None)
-        self.backend.requestShow.connect(self._show);self.backend.requestHide.connect(self.window.hide);self.backend.headsetConnected.connect(self._show);self.backend.notification.connect(lambda msg:self.tray.showMessage(DISPLAY_NAME,msg,QSystemTrayIcon.Information,4000))
+        menu.addAction(open_action);menu.addAction(refresh_action);menu.addAction(diag_action);menu.addSeparator();menu.addAction(exit_action);self.tray.setContextMenu(menu);self.menu=menu
+        self.tray.activated.connect(lambda reason:self.backend.showWindow() if reason in (QSystemTrayIcon.DoubleClick,QSystemTrayIcon.Trigger) else None)
+        self.backend.requestShow.connect(self._show);self.backend.requestHide.connect(self.window.hide);self.backend.headsetConnected.connect(self._show);self.backend.notification.connect(lambda msg:self.tray.showMessage(DISPLAY_NAME,msg,self.icon,5000))
         self.tray.show();self.timer=QTimer();self.timer.timeout.connect(self._tick);self.timer.start(1000)
         self.event_timer=QTimer();self.event_timer.timeout.connect(self.backend.process_hid_events);self.event_timer.start(100)
         self.qt.aboutToQuit.connect(self.m.close);threading.Thread(target=self._poll,daemon=True,name="Battery poll").start()
         if not self.background:QTimer.singleShot(0,self._show)
 
+    def _claim_instance(self):
+        """One monitor per user: a second start only brings the first window forward."""
+        peer=QLocalSocket();peer.connectToServer(self.INSTANCE_NAME)
+        if peer.waitForConnected(500):
+            if not self.background:
+                peer.write(b"show");peer.waitForBytesWritten(500)
+            peer.disconnectFromServer();return False
+        QLocalServer.removeServer(self.INSTANCE_NAME)
+        self.server=QLocalServer();self.server.newConnection.connect(self._on_peer)
+        if not self.server.listen(self.INSTANCE_NAME):log(f"single-instance server failed: {self.server.errorString()}")
+        return True
+
+    def _on_peer(self):
+        peer=self.server.nextPendingConnection()
+        if peer is None:return
+        def read():
+            if bytes(peer.readAll().data()).startswith(b"show"):self.backend.showWindow()
+        peer.readyRead.connect(read);peer.disconnected.connect(peer.deleteLater)
+
     def _show(self):self.window.showNormal();self.window.raise_();self.window.requestActivate()
     def _poll(self):
-        while self.m.running:self.m.refresh();time.sleep(10)
+        while self.m.running:
+            try:self.m.refresh()
+            except Exception as e:log(f"refresh failed: {e!r}")
+            time.sleep(10)
     def _tick(self):
-        self.backend.update();level=self.backend.batteryValue;self.tray.setIcon(app_icon(None if level<0 else level,self.backend.exactFresh));self.tray.setToolTip(f"DP-HS-1015 · {'?' if level<0 else str(level)+'%'} · {self.backend.modeValue}")
+        self.backend.update();view=self.backend.view;level=view["level"]
+        self.tray.setIcon(tray_icon(None if level<0 else level,view["exact_fresh"],self.icon))
+        charge="нет данных" if level<0 else f"{level}%"+(" (оценка)" if view["quality"]=="estimate" else "")
+        self.tray.setToolTip(f"DP-HS-1015: {charge}\n{view['status_title']}, {view['mode_value']}" if view["connected"] else "DP-HS-1015: не на связи")
     def run(self):return self.qt.exec()
 
 
 def main():
     try:
-        DATA_DIR.mkdir(parents=True,exist_ok=True); log(f"=== start {DISPLAY_NAME} ==="); return ModernApp().run()
+        DATA_DIR.mkdir(parents=True,exist_ok=True)
+        app=ModernApp()
+        if app.duplicate: return 0
+        log(f"=== start {DISPLAY_NAME} {APP_VERSION} ==="); return app.run()
     except Exception:
         t=traceback.format_exc(); log("FATAL\n"+t)
         print(t,file=sys.stderr)

@@ -33,6 +33,7 @@ __pycache__/
 !/probe_dongle.py
 !/test_drain_rate.py
 !/test_device.py
+!/test_connection.py
 /*.ps1
 !/build.ps1
 !/build-release.ps1

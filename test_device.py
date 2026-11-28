@@ -34,10 +34,6 @@ class DeviceTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "interface not found"):
                     app.query_radio_battery_dongle()
 
-    def test_launcher_path_is_used_for_autostart(self):
-        with patch.dict(app.os.environ, {"DPHS1015TOOL_LAUNCHER": r"D:\Apps Folder\DPHS1015Tool.exe"}):
-            self.assertEqual(app.startup_cmd(), r'"D:\Apps Folder\DPHS1015Tool.exe" --background')
-
 
 if __name__ == "__main__":
     unittest.main()
