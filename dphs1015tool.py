@@ -18,7 +18,7 @@ from PySide6.QtQml import QQmlApplicationEngine
 from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 
 APP_NAME = "DPHS1015Tool"
-APP_VERSION = "0.2.0"
+APP_VERSION = "0.2.1"
 DISPLAY_NAME = "DP-HS-1015 Monitor"
 VID, PID = 0x10D6, 0xB011
 BATTERY_KEY = "{104EA319-6EE2-4701-BD47-8DDBF425BBE5} 2"
@@ -656,8 +656,9 @@ class Monitor:
 
     The dongle reports link changes (55 6B: 0 = headset linked, 1 = link lost),
     and that report is the connection truth for 2.4G.  It answers GetBattVal
-    only part of the time while linked, so a silent dongle means "no fresh
-    reading", never "disconnected".
+    only while no audio stream is open on its playback endpoint (even a silent
+    stream blocks it), so a silent dongle means "no fresh reading", never
+    "disconnected".
     """
     def __init__(self):
         self.s=load_state(); self.lock=threading.RLock(); self.q=queue.Queue()
@@ -944,7 +945,7 @@ class Monitor:
             level=self.refresh_radio_battery(force=True)
             if level is not None:return True,f"Точный заряд через донгл: {level}%"
             if link is True:
-                return True,f"Донгл пока не ответил, показана оценка. Запрос повторяется каждые {int(DONGLE_RETRY_SECONDS)} с."
+                return True,"Донгл не отвечает, пока через него идёт звук. Показана оценка, точный замер придёт в паузе."
         self.refresh()
         with self.lock:cache=self.cache;bt=self.bt_connected
         if bt and cache is not None:return True,f"Заряд по данным Windows (Bluetooth): {cache}%"
@@ -1079,12 +1080,12 @@ def build_view(s, history=()):
     elif connected: remaining_value="—"; remaining_detail="появится вместе с расходом"
     else: remaining_value="—"; remaining_detail="нужна связь с гарнитурой"
 
-    silent_dt=parse_dt(s["radio_silent_since"])
     if not s["usb"]: dongle_value="Не найден"; dongle_detail="вставьте USB-донгл"; dongle_ok=False
     elif radio_fresh: dongle_value="Отвечает"; dongle_detail="замер "+time_ago(exact_dt); dongle_ok=True
     elif link is True:
         dongle_value="Молчит"; dongle_ok=True
-        dongle_detail=(f"с {clock_label(silent_dt)}, " if silent_dt else "")+f"запрос каждые {int(DONGLE_RETRY_SECONDS)} с"
+        # The dongle ignores HID queries while an audio stream is open on it.
+        dongle_detail="ответит, когда не будет звука"
     elif link is False: dongle_value="Подключён"; dongle_detail="гарнитура не на связи по 2.4G"; dongle_ok=True
     else: dongle_value="Подключён"; dongle_detail="ждём ответ гарнитуры"; dongle_ok=True
 

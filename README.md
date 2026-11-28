@@ -30,7 +30,9 @@ Python и драйверы ставить не нужно. Нужна 64-бит�
 - **Точно** — гарнитура только что сама сообщила заряд.
 - **Оценка** — последний точный замер минус расход за прошедшее время.
 
-Оценка нужна потому, что донгл отвечает на запрос заряда не всегда. Он может молчать часами, хотя гарнитура работает. В наших наблюдениях это совпадало с тем, что через донгл шёл звук, но причина не установлена. Программа повторяет запрос каждые 20 секунд и показывает точное значение, как только донгл ответит.
+Оценка нужна потому, что донгл не отвечает на запрос заряда, пока через него идёт звук. Достаточно, чтобы любая программа держала звуковой выход открытым, пусть даже в тишине. Через секунду-две после остановки звука донгл отвечает снова. Программа повторяет запрос каждые 20 секунд, так что точное значение появляется в первой же паузе.
+
+Если программа держит выход открытым постоянно (так делают, например, игровые движки и некоторые плееры), точных замеров не будет весь сеанс. Это нормально: оценка считается по реальному расходу.
 
 Остальное коротко:
 
@@ -85,7 +87,7 @@ No Python or drivers are needed. It needs 64-bit Windows and was tested on Windo
 
 The label under the charge says where it came from: **точно** is a value the headset has just reported, **оценка** is the last reported value minus the drain since then.
 
-The estimate exists because the dongle does not always answer the battery query. It can stay silent for hours while the headset works. In our observations this coincided with audio playing through the dongle, but the cause is not established. The app asks again every 20 seconds and shows the exact value as soon as the dongle answers.
+The estimate exists because the dongle does not answer the battery query while audio is playing through it. Any program holding the audio output open is enough, even when it plays silence. The dongle answers again a second or two after the audio stops. The app asks every 20 seconds, so the exact value shows up in the first pause.
 
 - The 2.4G connection state comes from the dongle's own link reports.
 - The Bluetooth value is the one Windows reports, and it can lag.
